@@ -7,7 +7,9 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
+using Org.Mentalis.Network.ProxySocket.Models;
 
 namespace SteamKit2;
 
@@ -97,7 +99,7 @@ class TcpConnection : IConnection
         Disconnected?.Invoke( this, new DisconnectedEventArgs( userRequestedDisconnect ) );
     }
 
-    private void ConnectCompleted(bool success)
+    private void ConnectCompleted(bool success, bool viaProxy)
     {
         // Always discard result if our request was cancelled
         // If we have no cancellation token source, we were already Release()'ed
@@ -131,7 +133,8 @@ class TcpConnection : IConnection
                     Name = "SK2-TcpConn"
                 };
 
-                CurrentEndPoint = socket!.RemoteEndPoint;
+                if (!viaProxy)
+                    CurrentEndPoint = socket!.RemoteEndPoint;
             }
 
             netThread.Start();
@@ -145,7 +148,7 @@ class TcpConnection : IConnection
         }
     }
 
-    private void TryConnect(int timeout)
+    private void TryConnect(int timeout, Proxy? proxy)
     {
         DebugLog.Assert( cancellationToken != null, nameof( TcpConnection ), "null CancellationToken in TryConnect" );
 
@@ -159,26 +162,20 @@ class TcpConnection : IConnection
         DebugLog.Assert( socket != null, nameof( TcpConnection ), "socket should not be null when connecting (we hold the net lock)" );
         DebugLog.Assert( CurrentEndPoint != null, nameof( TcpConnection ), "CurrentEndPoint should be non-null when connecting." );
 
+        var success = false;
         try
         {
             using var timeoutTokenSource = new CancellationTokenSource( timeout );
             using var connectCancellation = CancellationTokenSource.CreateLinkedTokenSource( cancellationToken.Token, timeoutTokenSource.Token );
 
-            if ( CurrentEndPoint is DnsEndPoint  dnsEP)
-            {
-                    
-                // Get IP addresses from the host
-                IPAddress[] addresses = Dns.GetHostAddresses( dnsEP.Host );
-                if ( addresses.Length > 0 )
-                {
-                    CurrentEndPoint=  new IPEndPoint( addresses[ 0 ], dnsEP.Port);
-                }
-            }
+            if (proxy == null)
+                CurrentEndPoint = ResolveEndPoint( CurrentEndPoint );
 
-            using ( connectCancellation.Token.Register( s => ( ( Socket )s! ).Dispose(), socket ) )
-            {
-                socket.Connect( CurrentEndPoint );
-            }
+            var connectEndPoint = proxy == null ? CurrentEndPoint : ResolveProxyEndPoint( proxy );
+
+            using var registration = connectCancellation.Token.Register( s => ( ( Socket )s! ).Dispose(), socket );
+            socket.Connect( connectEndPoint );
+            success = socket.Connected && (proxy == null || TryEstablishHttpTunnel( proxy, CurrentEndPoint ));
         }
         catch ( SocketException ) when ( cancellationToken.IsCancellationRequested )
         {
@@ -190,7 +187,91 @@ class TcpConnection : IConnection
 
         }
 
-        ConnectCompleted( socket.Connected );
+        ConnectCompleted( success, viaProxy: proxy != null );
+    }
+
+    private static EndPoint ResolveEndPoint(EndPoint endPoint)
+    {
+        if (endPoint is DnsEndPoint dnsEndPoint)
+        {
+            var addresses = Dns.GetHostAddresses( dnsEndPoint.Host );
+            if (addresses.Length > 0)
+                return new IPEndPoint( addresses[ 0 ], dnsEndPoint.Port );
+        }
+
+        return endPoint;
+    }
+
+    private static EndPoint ResolveProxyEndPoint(Proxy proxy)
+    {
+        if (IPAddress.TryParse( proxy.Host, out var address ))
+            return new IPEndPoint( address, proxy.Port );
+
+        return ResolveEndPoint( new DnsEndPoint( proxy.Host, proxy.Port ) );
+    }
+
+    private bool TryEstablishHttpTunnel(Proxy proxy, EndPoint targetEndPoint)
+    {
+        var authority = targetEndPoint switch
+        {
+            DnsEndPoint dnsEndPoint => $"{dnsEndPoint.Host}:{dnsEndPoint.Port}",
+            IPEndPoint ipEndPoint => ipEndPoint.ToString(),
+            _ => throw new InvalidOperationException( "Unsupported proxy tunnel destination." ),
+        };
+
+        var request = new StringBuilder( $"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n" );
+        if (!string.IsNullOrWhiteSpace( proxy.UserName ) || !string.IsNullOrWhiteSpace( proxy.Password ))
+        {
+            var credentials = Convert.ToBase64String( Encoding.ASCII.GetBytes( $"{proxy.UserName}:{proxy.Password}" ) );
+            request.Append( "Proxy-Authorization: Basic " ).Append( credentials ).Append( "\r\n" );
+        }
+
+        using var stream = new NetworkStream( socket!, ownsSocket: false );
+        stream.Write( Encoding.ASCII.GetBytes( request.Append( "\r\n" ).ToString() ) );
+        var statusLine = ReadProxyStatusLine( stream );
+        var statusParts = statusLine?.Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+        if (statusParts is not { Length: >= 2 }
+            || statusParts[ 0 ] is not ("HTTP/1.0" or "HTTP/1.1")
+            || !int.TryParse( statusParts[ 1 ], out var statusCode ))
+        {
+            log.LogDebug( nameof( TcpConnection ), "Invalid proxy CONNECT response for {0}", targetEndPoint );
+            return false;
+        }
+
+        if (statusCode is >= 200 and < 300)
+            return true;
+
+        log.LogDebug( nameof( TcpConnection ), "Proxy CONNECT failed ({0}) for {1}", statusCode, targetEndPoint );
+        return false;
+    }
+
+    private static string? ReadProxyStatusLine(NetworkStream stream)
+    {
+        // Consume only the proxy headers so a Steam packet sent immediately after them stays on the socket.
+        ReadOnlySpan<byte> terminator = "\r\n\r\n"u8;
+        Span<byte> value = stackalloc byte[ 1 ];
+        var statusLine = new StringBuilder();
+        var matched = 0;
+        var readingStatusLine = true;
+        for (var index = 0; index < 16384 && stream.Read( value ) == 1; index++)
+        {
+            if (value[ 0 ] == terminator[ matched ])
+            {
+                if (++matched == terminator.Length)
+                    return statusLine.ToString();
+            }
+            else
+            {
+                matched = value[ 0 ] == terminator[ 0 ] ? 1 : 0;
+            }
+
+            if (readingStatusLine && value[ 0 ] == '\r')
+                readingStatusLine = false;
+            if (readingStatusLine)
+                statusLine.Append( (char)value[ 0 ] );
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -204,22 +285,15 @@ class TcpConnection : IConnection
         {
             cancellationToken = new CancellationTokenSource();
             socket = new Socket( AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp );
-            if ( proxy != null )
-            {
-                socket!.ProxyEndPoint = new IPEndPoint( IPAddress.Parse( proxy!.Host ), proxy!.Port );
-                socket!.ProxyType = ProxyTypes.Https;
-                if ( !string.IsNullOrWhiteSpace( proxy!.UserName ) && !string.IsNullOrWhiteSpace( proxy!.Password ) )
-                {
-                    socket!.ProxyUser = proxy!.UserName;
-                    socket!.ProxyPass = proxy!.Password;
-                }
-            }
-
-            socket!.ReceiveTimeout = timeout;
-            socket!.SendTimeout = timeout;
+            socket.ReceiveTimeout = timeout;
+            socket.SendTimeout = timeout;
             CurrentEndPoint = endPoint;
-            log.LogDebug( "TcpConnection", "Connecting to {0}...", CurrentEndPoint );
-            TryConnect( timeout );
+            if (proxy == null)
+                log.LogDebug( nameof( TcpConnection ), "Connecting to {0}...", CurrentEndPoint );
+            else
+                log.LogDebug( nameof( TcpConnection ), "Connecting to {0} via proxy {1}:{2}...", CurrentEndPoint, proxy.Host, proxy.Port );
+
+            TryConnect( timeout, proxy );
         }
 
     }

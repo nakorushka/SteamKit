@@ -57,4 +57,10 @@
     <PackageReference Include="SuperSocket.Client.Proxy" Version="2.0.2" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Reference Include="ProxySocket">
+      <HintPath>ProxySocket.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
 </Project>

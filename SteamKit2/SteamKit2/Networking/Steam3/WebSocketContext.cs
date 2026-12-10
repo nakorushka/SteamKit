@@ -6,6 +6,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Org.Mentalis.Network.ProxySocket.Models;
 
 namespace SteamKit2;
 
@@ -32,12 +33,13 @@ partial class WebSocketConnection : IConnection
 
         public EndPoint EndPoint { get; }
 
-        public void Start(TimeSpan connectionTimeout)
+        public void Start(Proxy? proxy, TimeSpan connectionTimeout)
         {
-            runloopTask = RunCore(cts.Token, connectionTimeout).IgnoringCancellation(cts.Token);
+            var cancellationToken = cts.Token;
+            runloopTask = RunCore(proxy, cancellationToken, connectionTimeout).IgnoringCancellation(cancellationToken);
         }
 
-        async Task RunCore(CancellationToken cancellationToken, TimeSpan connectionTimeout)
+        async Task RunCore(Proxy? proxy, CancellationToken cancellationToken, TimeSpan connectionTimeout)
         {
             using (var timeout = new CancellationTokenSource())
             using (var combinedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token))
@@ -46,6 +48,15 @@ partial class WebSocketConnection : IConnection
 
                 try
                 {
+                    if (proxy != null)
+                    {
+                        var address = proxy.GetProxy(null) ?? throw new InvalidOperationException("The configured proxy has no address.");
+                        socket.Options.Proxy = new WebProxy(address)
+                        {
+                            Credentials = new NetworkCredential(proxy.UserName, proxy.Password),
+                        };
+                    }
+
                     await socket.ConnectAsync(connectionUri, combinedCancellation.Token).ConfigureAwait(false);
                 }
                 catch (TaskCanceledException) when (timeout.IsCancellationRequested)

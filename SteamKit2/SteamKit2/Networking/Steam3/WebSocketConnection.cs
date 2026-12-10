@@ -37,7 +37,7 @@ partial class WebSocketConnection : IConnection
         }
 
         CurrentEndPoint = newContext.EndPoint;
-        newContext.Start(TimeSpan.FromMilliseconds(timeout));
+        newContext.Start(proxy, TimeSpan.FromMilliseconds(timeout));
     }
 
     public void Disconnect(bool userInitiated)
@@ -60,7 +60,9 @@ partial class WebSocketConnection : IConnection
 
     void DisconnectCore(bool userInitiated, WebSocketContext? specificContext)
     {
-        var oldContext = Interlocked.Exchange(ref currentContext, null);
+        var oldContext = specificContext == null
+            ? Interlocked.Exchange(ref currentContext, null)
+            : Interlocked.CompareExchange(ref currentContext, null, specificContext);
         if (oldContext != null && (specificContext == null || oldContext == specificContext))
         {
             oldContext.Dispose();
